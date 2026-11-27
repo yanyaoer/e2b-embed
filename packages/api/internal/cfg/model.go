@@ -38,6 +38,11 @@ const (
 	// orchestrator address. Used to develop the API against the darwin dummy
 	// orchestrator on macOS, where neither Nomad nor Kubernetes is available.
 	ServiceDiscoveryProviderLocal = "local"
+	// ServiceDiscoveryProviderStatic returns a fixed list of orchestrator
+	// addresses. Used by deployments that run one orchestrator per host without
+	// a scheduler to enumerate them, such as a Docker Compose stack grown to
+	// more than one sandbox node.
+	ServiceDiscoveryProviderStatic = "static"
 )
 
 type Config struct {
@@ -103,6 +108,13 @@ type Config struct {
 	// ServiceDiscoveryProvider=local. Used for local dev against the darwin
 	// dummy orchestrator.
 	LocalOrchestratorAddress string `env:"LOCAL_ORCHESTRATOR_ADDRESS" envDefault:"127.0.0.1:5008"`
+
+	// StaticOrchestratorAddresses lists the orchestrator hosts by IP (the port
+	// comes from StaticOrchestratorPort). Used when
+	// ServiceDiscoveryProvider=static. Every entry must be reachable from the
+	// API, and both planes -- sandboxes and template builds -- read this list.
+	StaticOrchestratorAddresses []string `env:"SERVICE_DISCOVERY_STATIC" envSeparator:","`
+	StaticOrchestratorPort      uint16   `env:"SERVICE_DISCOVERY_STATIC_PORT" envDefault:"5008"`
 
 	// Used when ServiceDiscoveryProvider is kubernetes or nomad+kubernetes.
 	// Empty K8sAPIEndpoint uses the pod's own ServiceAccount and only works
@@ -348,7 +360,7 @@ func Parse() (Config, error) {
 		config.AuthDBConnectionString = config.PostgresConnectionString
 	}
 
-	if !slices.Contains([]string{"", ServiceDiscoveryProviderNomad, ServiceDiscoveryProviderKubernetes, ServiceDiscoveryProviderNomadKubernetes, ServiceDiscoveryProviderLocal}, config.ServiceDiscoveryProvider) {
+	if !slices.Contains([]string{"", ServiceDiscoveryProviderNomad, ServiceDiscoveryProviderKubernetes, ServiceDiscoveryProviderNomadKubernetes, ServiceDiscoveryProviderLocal, ServiceDiscoveryProviderStatic}, config.ServiceDiscoveryProvider) {
 		return config, newFailureError(
 			FailureConditionInvalidServiceDiscoveryProvider,
 			fmt.Sprintf("invalid service discovery provider: %s", config.ServiceDiscoveryProvider),

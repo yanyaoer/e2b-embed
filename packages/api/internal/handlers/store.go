@@ -92,6 +92,8 @@ func newServiceDiscovery(ctx context.Context, config cfg.Config, newKube kubeCli
 		return newComposedServiceDiscovery(ctx, config, newKube)
 	case cfg.ServiceDiscoveryProviderLocal:
 		return newLocalServiceDiscovery(config)
+	case cfg.ServiceDiscoveryProviderStatic:
+		return newStaticServiceDiscovery(config)
 	default: // ServiceDiscoveryProviderNomad
 		return newNomadServiceDiscovery(config)
 	}
@@ -165,6 +167,20 @@ func newLocalServiceDiscovery(config cfg.Config) (serviceDiscovery, error) {
 	// point at the same address — the same backend, now that there is only one.
 	// An instance that does not report the TemplateBuilder role (the darwin
 	// dummy) registers with IsBuilder=false and is never selected for builds.
+	return serviceDiscovery{nodes: nodes, templateBuilders: nodes}, nil
+}
+
+func newStaticServiceDiscovery(config cfg.Config) (serviceDiscovery, error) {
+	if len(config.StaticOrchestratorAddresses) == 0 {
+		return serviceDiscovery{}, fmt.Errorf("static orchestrator discovery: SERVICE_DISCOVERY_STATIC lists no address")
+	}
+
+	nodes := servicediscovery.NewStatic(config.StaticOrchestratorAddresses, config.StaticOrchestratorPort)
+
+	// As with the single local address: every node in the list runs the
+	// orchestrator, and the ones started with the template-manager role answer
+	// builds. A node without the role registers with IsBuilder=false and is
+	// never selected for builds.
 	return serviceDiscovery{nodes: nodes, templateBuilders: nodes}, nil
 }
 
