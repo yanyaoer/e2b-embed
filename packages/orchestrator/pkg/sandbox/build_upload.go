@@ -199,13 +199,14 @@ func (u *Upload) Wait(ctx context.Context) error {
 }
 
 // Finish signals the upload's terminal outcome. Same-orch waiters wake on the
-// future; cross-orch waiters wake on the Redis hint published here. The
-// template cache pin is returned either way, with the outcome: a failed upload
-// leaves its layer marked unlanded, so the cache never releases the entry that
-// is the only copy of the snapshot and it stays on its TTL, counted as
-// unlanded if it is a pause layer. Only an upload whose snapshot the API
-// already relies on ends this way; a caller whose snapshot nothing will read
-// after a failure ends it with Abandon instead. Only the first of Finish and Abandon has an effect.
+// future; cross-orch waiters wake on the Redis hint published here. A landed
+// upload returns the template cache pin. A failed one keeps it, and the cache
+// also holds the snapshot's diffs off their TTL and off disk-pressure
+// eviction: the local entry is the only copy of the snapshot until it is
+// re-uploaded, and it is counted as unlanded if it is a pause layer. Only an
+// upload whose snapshot the API already relies on ends this way; a caller
+// whose snapshot nothing will read after a failure ends it with Abandon
+// instead. Only the first of Finish and Abandon has an effect.
 func (u *Upload) Finish(ctx context.Context, uploadErr error) {
 	if !u.finished.CompareAndSwap(false, true) {
 		return

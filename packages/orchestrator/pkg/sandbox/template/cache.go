@@ -949,6 +949,19 @@ func (c *Cache) AddSnapshot(
 	// provisional source was serving from.
 	provisionalSwapDone func(),
 ) (finishUpload func(UploadOutcome), err error) {
+	// The diffs this snapshot's own upload carries. If the upload fails for
+	// good they are the only copy, and uploadFinisher holds them.
+	var uploadedKeys []build.DiffStoreKey
+	for _, d := range []build.Diff{memfileDiff, rootfsDiff} {
+		if d == nil {
+			continue
+		}
+		if _, isNoDiff := d.(*build.NoDiff); isNoDiff {
+			continue
+		}
+		uploadedKeys = append(uploadedKeys, d.CacheKey())
+	}
+
 	switch memfileDiff.(type) {
 	case *build.NoDiff:
 	default:
@@ -1056,7 +1069,7 @@ func (c *Cache) AddSnapshot(
 		pins = 2
 	}
 	cachedTemplate, releases := c.getTemplateWithFetch(ctx, storageTemplate, 0, pins, lineage.supersedes())
-	finishUpload = c.uploadFinisher(cachedTemplate, releases[0])
+	finishUpload = c.uploadFinisher(cachedTemplate, releases[0], uploadedKeys...)
 	var releaseSwap func()
 	if swaps {
 		releaseSwap = releases[1]

@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -41,6 +42,13 @@ var outcomeMetric = utils.Must(meter.Int64Counter("orchestrator.templates.cache.
 // reaches whichever outcome its next edge or its expiry gives it.
 var suppressedMetric = utils.Must(meter.Int64Counter("orchestrator.templates.cache.snapshot_layer_release_suppressed",
 	metric.WithDescription("Superseded pause layers that would have been released with the release off, once per layer"),
+	metric.WithUnit("{layer}")))
+
+// unlandedHeldMetric counts snapshot layers kept on this node because their
+// upload failed for good. Any increase means a layer exists only locally:
+// alert on it, and do not restart the orchestrator until it is re-uploaded.
+var unlandedHeldMetric = utils.Must(meter.Int64Counter("orchestrator.templates.cache.snapshot_layers_unlanded_held",
+	metric.WithDescription("Snapshot layers whose upload failed, kept pinned on this node as the only copy"),
 	metric.WithUnit("{layer}")))
 
 var (
@@ -334,7 +342,15 @@ func (c *Cache) releaseSupersededLocked(ctx context.Context, t Template) bool {
 // refs == 0 edge the return produces already reads the outcome. The other
 // order would evaluate the release with the upload still running and leave a
 // landed layer to its TTL. Only the first call acts.
-func (c *Cache) uploadFinisher(t Template, release func()) func(UploadOutcome) {
+//
+// UploadFailed is the exception: storage does not have the snapshot, so the
+// local entry and its diffs (heldKeys) are the only copy, and a chain that
+// maps into them breaks for good once they are dropped. The pin is kept for
+// the rest of the process and the diffs are held in the build store, so
+// neither the template TTL nor the diff TTL or disk pressure can remove them.
+// A restart still loses them (headers live only in memory); it must wait
+// until the layer is re-uploaded.
+func (c *Cache) uploadFinisher(t Template, release func(), heldKeys ...build.DiffStoreKey) func(UploadOutcome) {
 	var once sync.Once
 
 	return func(outcome UploadOutcome) {
@@ -346,9 +362,30 @@ func (c *Cache) uploadFinisher(t Template, release func()) func(UploadOutcome) {
 				}
 				c.extendMu.Unlock()
 			}
+			if outcome == UploadFailed {
+				c.holdUnlanded(t, heldKeys)
+
+				return
+			}
 			release()
 		})
 	}
+}
+
+// holdUnlanded keeps a failed upload's diffs on this node. The template pin
+// the caller keeps protects the entry itself.
+func (c *Cache) holdUnlanded(t Template, keys []build.DiffStoreKey) {
+	held := 0
+	for _, key := range keys {
+		if c.buildStore != nil && c.buildStore.Hold(key) {
+			held++
+		}
+	}
+	unlandedHeldMetric.Add(context.Background(), 1)
+	logger.L().Warn(context.Background(), "snapshot upload failed: keeping the only local copy pinned until it is re-uploaded; do not restart this orchestrator",
+		zap.String("cache_identifier", t.Files().CacheIdentifier),
+		zap.Int("diffs_held", held),
+		zap.Int("diffs", len(keys)))
 }
 
 // watchFetch re-evaluates t once every device it will close has resolved,

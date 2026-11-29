@@ -60,6 +60,14 @@ type DiffStore struct {
 	// live entry depends on — e.g. the memfile diff whose DedupedMemfdCache is
 	// also serving an in-flight provisional resume.
 	pinned sync.Map // map[DiffStoreKey]struct{}
+
+	// held entries are the only copy of a snapshot whose upload failed for
+	// good: storage does not have them, so dropping the file loses the layer
+	// for every sandbox whose chain maps into it. Unlike pinned, a hold also
+	// takes the entry off its TTL, and it is never lifted while the process
+	// lives. It is a separate set from pinned because Pin/Unpin is a boolean
+	// owned by the provisional swap, whose Unpin would otherwise lift it.
+	held sync.Map // map[DiffStoreKey]struct{}
 }
 
 func NewDiffStore(
@@ -87,7 +95,17 @@ func NewDiffStore(
 		pdDelay:   delay,
 	}
 
-	cache.OnEviction(func(ctx context.Context, _ ttlcache.EvictionReason, item *ttlcache.Item[DiffStoreKey, Diff]) {
+	cache.OnEviction(func(ctx context.Context, reason ttlcache.EvictionReason, item *ttlcache.Item[DiffStoreKey, Diff]) {
+		// A held diff is the only copy of its layer. Hold takes it off the TTL,
+		// so this only catches an expiry that raced the hold: put it back
+		// instead of deleting the file. Explicit deletes still go through.
+		if reason == ttlcache.EvictionReasonExpired && ds.isHeld(item.Key()) {
+			ds.cache.Set(item.Key(), item.Value(), ttlcache.NoTTL)
+			logger.L().Warn(ctx, "kept a held diff past its TTL: its upload failed and it is the only copy", zap.Any("item_key", item.Key()))
+
+			return
+		}
+
 		if insertedAt, ok := ds.insertionTimes.LoadAndDelete(item.Key()); ok {
 			duration := time.Since(insertedAt.(time.Time))
 			residenceDurationMetric.Record(ctx, int64(duration.Seconds()))
@@ -177,7 +195,7 @@ func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create fu
 			return nil, err
 		}
 
-		s.cache.Set(key, diff, ttlcache.DefaultTTL)
+		s.cache.Set(key, diff, s.ttlFor(key))
 		s.insertionTimes.Store(diff.CacheKey(), insertTime)
 
 		return diff, nil
@@ -191,7 +209,7 @@ func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create fu
 
 func (s *DiffStore) Add(d Diff) {
 	s.resetDelete(d.CacheKey())
-	s.cache.Set(d.CacheKey(), d, ttlcache.DefaultTTL)
+	s.cache.Set(d.CacheKey(), d, s.ttlFor(d.CacheKey()))
 	s.insertionTimes.LoadOrStore(d.CacheKey(), time.Now())
 }
 
@@ -323,7 +341,7 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 
 		// Skip pinned entries (e.g. a memfile diff still backing an in-flight
 		// provisional resume); closing them would tear down shared state.
-		if s.isPinned(item.Key()) {
+		if s.isPinned(item.Key()) || s.isHeld(item.Key()) {
 			return true
 		}
 
@@ -388,6 +406,40 @@ func (s *DiffStore) isPinned(key DiffStoreKey) bool {
 	return ok
 }
 
+// Hold keeps key's diff on this node for the rest of the process: it is taken
+// off its TTL, skipped by disk-pressure eviction, and put back if a TTL
+// expiry still reaches it. For the diff of a snapshot whose upload failed,
+// which makes the local file the only copy. It reports whether the diff was
+// cached; a hold on an absent key still protects a later Add of it.
+func (s *DiffStore) Hold(key DiffStoreKey) bool {
+	s.held.Store(key, struct{}{})
+	s.resetDelete(key)
+
+	item := s.cache.Get(key)
+	if item == nil {
+		return false
+	}
+	s.cache.Set(key, item.Value(), ttlcache.NoTTL)
+
+	return true
+}
+
+func (s *DiffStore) isHeld(key DiffStoreKey) bool {
+	_, ok := s.held.Load(key)
+
+	return ok
+}
+
+// ttlFor is the TTL an insert of key gets: none for a held key, so a re-Add
+// of a held diff cannot put it back on the clock.
+func (s *DiffStore) ttlFor(key DiffStoreKey) time.Duration {
+	if s.isHeld(key) {
+		return ttlcache.NoTTL
+	}
+
+	return ttlcache.DefaultTTL
+}
+
 func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize int64) {
 	s.pdMu.Lock()
 	defer s.pdMu.Unlock()
@@ -412,8 +464,10 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 			// fire time — the last point before eviction — since deleting a
 			// pinned diff would tear down state an in-flight provisional resume
 			// still needs. Clear the pending-delete record so the entry becomes
-			// eligible for eviction again once it is unpinned.
-			if s.isPinned(key) {
+			// eligible for eviction again once it is unpinned. A hold is checked
+			// the same way: Hold cancels a pending delete, but one already past
+			// that point must not drop the only copy of a layer either.
+			if s.isPinned(key) || s.isHeld(key) {
 				s.resetDelete(key)
 
 				return
