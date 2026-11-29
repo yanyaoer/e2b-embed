@@ -118,9 +118,14 @@ const (
 	// cache entry is gone. The caller keeps an entry the child already carries
 	// and otherwise heals from the stored header without LoadHeader's backfill.
 	verdictFutureNoEntry AncestorVerdict = "future_no_entry"
-	// verdictP2PPoll: the header was polled from remote storage while a peer,
-	// or a local entry still pending its upload, finished it.
+	// verdictP2PPoll: the header was polled from remote storage while a peer
+	// finished the upload.
 	verdictP2PPoll AncestorVerdict = "p2p_poll"
+	// verdictStrandedPending: the local entry is still pending an upload that
+	// no future and no peer is running; storage was read once instead of
+	// polled. A nil header means the data is stored without a header and
+	// resolves as legacy uncompressed.
+	verdictStrandedPending AncestorVerdict = "stranded_pending"
 	// verdictError: Wait failed, and so does the child's upload.
 	verdictError AncestorVerdict = "error"
 )
@@ -133,7 +138,9 @@ const (
 // successfully for an entry that is gone fails the wait unless
 // SnapshotCacheAncestorStorageFallbackFlag is on, in which case it returns a
 // nil header with verdictFutureNoEntry. A build this node's template cache
-// released returns verdictFutureNoEntry there whatever the flag reads.
+// released returns verdictFutureNoEntry there whatever the flag reads. A local
+// entry still pending an upload that no future and no peer is running is read
+// from storage once (verdictStrandedPending) rather than polled for the budget.
 func (u *Uploads) Wait(ctx context.Context, buildID uuid.UUID, t build.DiffType) (*header.Header, AncestorVerdict, error) {
 	h, verdict, _, err := u.wait(ctx, buildID, t)
 
@@ -170,7 +177,22 @@ func (u *Uploads) wait(ctx context.Context, buildID uuid.UUID, t build.DiffType)
 
 	if item := u.futures.Get(buildID); item != nil {
 		if err := item.Value().WaitWithContext(ctx); err != nil {
-			return nil, verdictError, released, fmt.Errorf("wait for upload %s: %w", buildID, err)
+			if d == nil || ctx.Err() != nil || !d.Header().IncompletePendingUpload {
+				return nil, verdictError, released, fmt.Errorf("wait for upload %s: %w", buildID, err)
+			}
+			// The upload failed for good and left its entry pending. Its
+			// bytes may have reached storage since (backfilled by hand, #1269
+			// on ai-framework/bot), so resolve it as a stranded entry; the
+			// upload's own error still fails the wait when storage cannot.
+			h, serr := u.resolveStrandedPending(ctx, buildID, t)
+			if serr != nil {
+				return nil, verdictError, released, fmt.Errorf("wait for upload %s: %w", buildID, errors.Join(err, serr))
+			}
+			if h != nil {
+				d.SwapHeader(h)
+			}
+
+			return h, verdictStrandedPending, released, nil
 		}
 		if d == nil {
 			// A build this node released has no entry by design: it heals
@@ -190,8 +212,26 @@ func (u *Uploads) wait(ctx context.Context, buildID uuid.UUID, t build.DiffType)
 		return d.Header(), verdictEntry, released, nil
 	}
 
-	if d == nil && !u.p2p.IsActive(buildID.String()) {
+	peerActive := u.p2p != nil && u.p2p.IsActive(buildID.String())
+
+	if d == nil && !peerActive {
 		return nil, verdictNoFuture, released, nil
+	}
+
+	if d != nil && !peerActive {
+		// A local entry still pending its upload, with no upload future and
+		// no peer uploading it: this node's own upload ended without swapping
+		// the finalized header (it failed, and its future has expired). No
+		// header is on its way, so polling for one only ends at the budget.
+		h, err := u.resolveStrandedPending(ctx, buildID, t)
+		if err != nil {
+			return nil, verdictError, released, err
+		}
+		if h != nil {
+			d.SwapHeader(h)
+		}
+
+		return h, verdictStrandedPending, released, nil
 	}
 
 	// P2P mid-upload. Poll remote storage, then swap onto the local device.
@@ -207,6 +247,53 @@ func (u *Uploads) wait(ctx context.Context, buildID uuid.UUID, t build.DiffType)
 	}
 
 	return h, verdictP2PPoll, released, nil
+}
+
+// resolveStrandedPending reads, once, what remote storage holds for a build
+// whose local entry is still pending an upload nobody is running. A stored
+// header is returned for the caller to swap in. A data file at the
+// uncompressed path with no header (bytes backfilled by hand, #1269 on
+// ai-framework/bot) returns a nil header: the build is then a legacy
+// uncompressed one, which the caller's heal and the read path already resolve
+// (createDiff latches it as uncompressed). Neither in storage fails at once,
+// since the child would reference bytes that are only on this node.
+func (u *Uploads) resolveStrandedPending(ctx context.Context, buildID uuid.UUID, t build.DiffType) (*header.Header, error) {
+	if u.persistence == nil {
+		return nil, fmt.Errorf("build %s/%s pending an upload that is not running, and no storage to resolve it from", buildID, t)
+	}
+
+	paths := storage.Paths{BuildID: buildID.String()}
+
+	h, _, err := header.LoadHeader(ctx, u.persistence, paths.HeaderFile(string(t)))
+	if err == nil {
+		return h, nil
+	}
+	if !errors.Is(err, storage.ErrObjectNotExist) {
+		return nil, fmt.Errorf("load header of stranded pending build %s/%s: %w", buildID, t, err)
+	}
+
+	dataPath := paths.DataFile(string(t), storage.CompressionNone)
+	blob, err := u.persistence.OpenBlob(ctx, dataPath)
+	if err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
+		return nil, fmt.Errorf("open data file of stranded pending build %s/%s: %w", buildID, t, err)
+	}
+	exists := false
+	if err == nil {
+		exists, err = blob.Exists(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("check data file of stranded pending build %s/%s: %w", buildID, t, err)
+		}
+	}
+	if !exists {
+		return nil, fmt.Errorf("build %s/%s pending an upload that is not running, with neither header nor data at %s: %w", buildID, t, dataPath, storage.ErrObjectNotExist)
+	}
+
+	logger.L().Warn(ctx, "stranded pending ancestor has data but no header in storage, resolving it as legacy uncompressed",
+		logger.WithBuildID(buildID.String()),
+		zap.String("file_type", string(t)),
+	)
+
+	return nil, nil
 }
 
 // releasedHere reports whether this node's template cache released buildID's

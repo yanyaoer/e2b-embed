@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
@@ -643,9 +644,9 @@ func TestAppendAncestorBuilds_CountsEachAncestorOnce(t *testing.T) {
 	require.Equal(t, map[string]int64{"entry/overwrite": 1, "error/none": 1}, delta())
 }
 
-// A pending local entry with no future is polled from storage, and counted
-// under that verdict.
-func TestAppendAncestorBuilds_CountsRemotePoll(t *testing.T) {
+// A pending local entry with no future and no peer uploading it is read from
+// storage once, and counted under the stranded verdict.
+func TestAppendAncestorBuilds_CountsStrandedPendingRead(t *testing.T) {
 	t.Parallel()
 
 	uploads, cache := newUploads(t)
@@ -671,7 +672,106 @@ func TestAppendAncestorBuilds_CountsRemotePoll(t *testing.T) {
 	delta := watchAncestorResolutions(t)
 	require.NoError(t, u.appendAncestorBuilds(t.Context(), dst, mappingTo(t, ancestorID), build.Memfile))
 	require.Equal(t, map[uuid.UUID]headers.BuildData{ancestorID: {Size: 9}}, dst)
-	require.Equal(t, map[string]int64{"p2p_poll/overwrite": 1}, delta())
+	require.Equal(t, map[string]int64{"stranded_pending/overwrite": 1}, delta())
+}
+
+// putStrandedPending caches buildID as a memfile entry still pending its
+// upload, with no upload future: what a failed pause leaves once the future's
+// TTL has passed.
+func putStrandedPending(t *testing.T, cache *fakeCache, buildID uuid.UUID) {
+	t.Helper()
+
+	tpl := templatemocks.NewMockTemplate(t)
+	dev := blockmocks.NewMockReadonlyDevice(t)
+	dev.EXPECT().Header().Return(&headers.Header{
+		Metadata:                &headers.Metadata{Version: headers.MetadataVersionV4},
+		IncompletePendingUpload: true,
+	})
+	tpl.EXPECT().Memfile(mock.Anything).Return(dev, nil)
+	cache.put(buildID.String(), tpl)
+}
+
+// serveStoredData answers the uncompressed memfile data path of buildID with
+// a blob whose Exists reports exists.
+func serveStoredData(t *testing.T, provider *storage.MockStorageProvider, buildID uuid.UUID, exists bool) {
+	t.Helper()
+
+	blob := storage.NewMockBlob(t)
+	blob.EXPECT().Exists(mock.Anything).Return(exists, nil).Once()
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: buildID.String()}.DataFile(storage.MemfileName, storage.CompressionNone)).
+		Return(blob, nil).Once()
+}
+
+// #1269 (ai-framework/bot): the ancestor's pause upload failed, its data was
+// backfilled into storage by hand and its header never was. A child's walk
+// must not poll for that header until the budget runs out: the ancestor
+// resolves as legacy uncompressed (no entry in the child, left to the read
+// path) and the child's upload goes on.
+func TestAppendAncestorBuilds_StrandedPendingDataWithoutHeader(t *testing.T) {
+	t.Parallel()
+
+	uploads, cache := newUploads(t)
+	uploads.p2p = peerclient.NopResolver()
+	ancestorID := uuid.New()
+	putStrandedPending(t, cache, ancestorID)
+
+	provider := storage.NewMockStorageProvider(t)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist)
+	serveStoredData(t, provider, ancestorID, true)
+	uploads.persistence = provider
+
+	// The heal after Wait reads the same absent header through the upload's store.
+	store := storage.NewMockStorageProvider(t)
+	store.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist).Once()
+
+	// Far below the 2 h header poll budget: the old path ends here with
+	// context.DeadlineExceeded.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	dst := map[uuid.UUID]headers.BuildData{}
+	u := &Upload{buildID: uuid.New(), uploads: uploads, store: store}
+	delta := watchAncestorResolutions(t)
+	require.NoError(t, u.appendAncestorBuilds(ctx, dst, mappingTo(t, ancestorID), build.Memfile))
+	require.Empty(t, dst)
+	require.Equal(t, map[string]int64{"stranded_pending/absent": 1}, delta())
+}
+
+// With neither the header nor the data in storage, the stranded ancestor
+// fails the child's walk at once rather than after the poll budget: the child
+// would reference bytes that only this node holds.
+func TestAppendAncestorBuilds_StrandedPendingNothingStoredFailsFast(t *testing.T) {
+	t.Parallel()
+
+	uploads, cache := newUploads(t)
+	uploads.p2p = peerclient.NopResolver()
+	ancestorID := uuid.New()
+	putStrandedPending(t, cache, ancestorID)
+
+	provider := storage.NewMockStorageProvider(t)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.DataFile(storage.MemfileName, storage.CompressionNone)).
+		Return(nil, storage.ErrObjectNotExist).Once()
+	uploads.persistence = provider
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	u := &Upload{buildID: uuid.New(), uploads: uploads, store: storage.NewMockStorageProvider(t)}
+	delta := watchAncestorResolutions(t)
+	err := u.appendAncestorBuilds(ctx, map[uuid.UUID]headers.BuildData{}, mappingTo(t, ancestorID), build.Memfile)
+	require.ErrorIs(t, err, storage.ErrObjectNotExist)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, ancestorID.String())
+	require.Equal(t, map[string]int64{"error/none": 1}, delta())
 }
 
 func newDropProvisionalFF(t *testing.T, on bool) *featureflags.Client {
@@ -747,4 +847,65 @@ func TestNewUpload_DropsProvisionalHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+// While the failed upload's future is still in the table, a pending entry
+// whose data has since reached storage without a header resolves the same
+// way, instead of failing every child with the parent's upload error until
+// the future expires.
+func TestAppendAncestorBuilds_FailedFutureDataWithoutHeader(t *testing.T) {
+	t.Parallel()
+
+	uploads, cache := newUploads(t)
+	uploads.p2p = peerclient.NopResolver()
+	ancestorID := uuid.New()
+	putStrandedPending(t, cache, ancestorID)
+	firedFuture(t, uploads, ancestorID, errors.New("retry budget exhausted"))
+
+	provider := storage.NewMockStorageProvider(t)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist)
+	serveStoredData(t, provider, ancestorID, true)
+	uploads.persistence = provider
+
+	store := storage.NewMockStorageProvider(t)
+	store.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist).Once()
+
+	dst := map[uuid.UUID]headers.BuildData{}
+	u := &Upload{buildID: uuid.New(), uploads: uploads, store: store}
+	delta := watchAncestorResolutions(t)
+	require.NoError(t, u.appendAncestorBuilds(t.Context(), dst, mappingTo(t, ancestorID), build.Memfile))
+	require.Empty(t, dst)
+	require.Equal(t, map[string]int64{"stranded_pending/absent": 1}, delta())
+}
+
+// With nothing in storage, the failed future's own error still fails the walk.
+func TestAppendAncestorBuilds_FailedFutureNothingStored(t *testing.T) {
+	t.Parallel()
+
+	uploads, cache := newUploads(t)
+	uploads.p2p = peerclient.NopResolver()
+	ancestorID := uuid.New()
+	putStrandedPending(t, cache, ancestorID)
+	uploadErr := errors.New("retry budget exhausted")
+	firedFuture(t, uploads, ancestorID, uploadErr)
+
+	provider := storage.NewMockStorageProvider(t)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.HeaderFile(storage.MemfileName)).
+		Return(nil, storage.ErrObjectNotExist)
+	provider.EXPECT().
+		OpenBlob(mock.Anything, storage.Paths{BuildID: ancestorID.String()}.DataFile(storage.MemfileName, storage.CompressionNone)).
+		Return(nil, storage.ErrObjectNotExist).Once()
+	uploads.persistence = provider
+
+	u := &Upload{buildID: uuid.New(), uploads: uploads, store: storage.NewMockStorageProvider(t)}
+	delta := watchAncestorResolutions(t)
+	err := u.appendAncestorBuilds(t.Context(), map[uuid.UUID]headers.BuildData{}, mappingTo(t, ancestorID), build.Memfile)
+	require.ErrorIs(t, err, uploadErr)
+	require.ErrorIs(t, err, storage.ErrObjectNotExist)
+	require.Equal(t, map[string]int64{"error/none": 1}, delta())
 }
