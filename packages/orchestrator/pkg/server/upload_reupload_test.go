@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -54,6 +55,15 @@ func (l *outcomeLog) got() []template.UploadOutcome {
 func heldUpload(t *testing.T, putErrs ...error) (*snapshotResult, *outcomeLog, *atomic.Int64) {
 	t.Helper()
 
+	res, log, puts, _ := heldUploadStore(t, putErrs...)
+
+	return res, log, puts
+}
+
+// heldUploadStore is heldUpload, also returning the storage it writes to.
+func heldUploadStore(t *testing.T, putErrs ...error) (*snapshotResult, *outcomeLog, *atomic.Int64, storage.StorageProvider) {
+	t.Helper()
+
 	metaPath := filepath.Join(t.TempDir(), "metadata.json")
 	require.NoError(t, os.WriteFile(metaPath, []byte("{}"), 0o600))
 
@@ -92,7 +102,7 @@ func heldUpload(t *testing.T, putErrs ...error) (*snapshotResult, *outcomeLog, *
 		upload:         upload,
 		completeUpload: upload.Finish,
 		abandonUpload:  upload.Abandon,
-	}, log, &puts
+	}, log, &puts, store
 }
 
 // fastReuploads shortens the re-upload schedule for one test. Tests that call
@@ -147,8 +157,8 @@ func TestKeepReuploading_StopsOnNonRetryableError(t *testing.T) {
 	assert.Equal(t, int64(1), puts.Load())
 }
 
-// Shutdown ends the re-uploads: a restart loses the held copy either way, so
-// a graceful shutdown has nothing to wait for.
+// Shutdown ends the re-uploads without waiting: the held copy on disk is
+// re-uploaded by the next start (TestResumeHeldUploads_*).
 func TestKeepReuploading_StopsAtShutdown(t *testing.T) {
 	fastReuploads(t)
 	s, shutdown := shutdownServer(t)
@@ -262,4 +272,102 @@ func TestKeepsReuploading(t *testing.T) {
 	require.Error(t, terminal)
 	assert.False(t, keepsReuploading(terminal))
 	assert.False(t, keepsReuploading(nil))
+}
+
+// A held snapshot whose re-upload had not landed when the orchestrator
+// restarted is uploaded by the next start from the copy persistHeldUpload
+// kept on disk, retried until storage takes it, and the copy is removed once
+// it lands (muse #1269: before, the restart lost the layer).
+func TestResumeHeldUploads_UploadsAfterRestart(t *testing.T) {
+	fastReuploads(t)
+	heldRoot := filepath.Join(t.TempDir(), "held-uploads")
+	storageDown := errors.New("PutObject: 500 Internal Server Error")
+	res, _, puts, store := heldUploadStore(t, storageDown, storageDown)
+
+	before, _ := shutdownServer(t)
+	before.config.HeldUploadsDir = heldRoot
+	res.completeUpload(t.Context(), storageDown)
+	before.persistHeldUpload(t.Context(), testHarvestSandbox(), res)
+	dir := filepath.Join(heldRoot, res.upload.BuildID().String())
+	require.DirExists(t, dir)
+	before.shutdown()
+
+	after, _ := shutdownServer(t)
+	after.config.HeldUploadsDir = heldRoot
+	after.persistence = store
+	after.ResumeHeldUploads(t.Context())
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(dir)
+
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, time.Millisecond, "the landed upload removes its held copy")
+	assert.Equal(t, int64(3), puts.Load(), "two failed attempts after the restart, then the one that landed")
+}
+
+// A restored upload that fails with an error retrying cannot fix stops, and
+// leaves its held copy for a person: the next start tries it again.
+func TestResumeHeldUploads_KeepsTheCopyOnNonRetryableError(t *testing.T) {
+	fastReuploads(t)
+	heldRoot := t.TempDir()
+	res, _, puts, store := heldUploadStore(t, storage.ErrObjectNotExist)
+
+	s, _ := shutdownServer(t)
+	s.config.HeldUploadsDir = heldRoot
+	s.persistence = store
+	_, err := res.upload.PersistHeld(t.Context(), heldRoot)
+	require.NoError(t, err)
+
+	uploads := sandbox.NewUploads(nil, store, nil, nil, nil)
+	t.Cleanup(uploads.Stop)
+	restored, err := sandbox.RestoreHeldUploads(t.Context(), heldRoot, uploads, store, storage.CompressConfig{}, nil)
+	require.NoError(t, err)
+	require.Len(t, restored, 1)
+	s.resumeHeldUpload(t.Context(), restored[0])
+
+	assert.Equal(t, int64(1), puts.Load())
+	assert.DirExists(t, restored[0].HeldDir())
+	assert.ErrorIs(t, restored[0].Wait(t.Context()), storage.ErrObjectNotExist, "waiters learn the upload failed")
+}
+
+// Without a held-uploads directory nothing is kept and nothing is resumed.
+func TestPersistHeldUpload_DisabledWithoutDir(t *testing.T) {
+	res, _, _ := heldUpload(t)
+	s, _ := shutdownServer(t)
+
+	s.persistHeldUpload(t.Context(), testHarvestSandbox(), res)
+	assert.Empty(t, res.upload.HeldDir())
+	s.ResumeHeldUploads(t.Context())
+}
+
+// Only an upload that ran out of its retry budget is kept on disk and
+// re-uploaded; one that ended any other way is not held.
+func TestKeepFailedUpload_PersistsOnlyAnExhaustedBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		held bool
+	}{
+		{name: "budget exhausted", err: fmt.Errorf("upload: %w", retry.ErrBudgetExhausted), held: true},
+		{name: "not retryable", err: storage.ErrObjectNotExist},
+		{name: "landed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, shutdown := shutdownServer(t)
+			s.config.HeldUploadsDir = t.TempDir()
+			res, _, _ := heldUpload(t, errors.New("storage still down"))
+			res.completeUpload(t.Context(), tc.err)
+
+			s.keepFailedUpload(t.Context(), testHarvestSandbox(), res, tc.err)
+			shutdown()
+
+			dir := filepath.Join(s.config.HeldUploadsDir, res.upload.BuildID().String())
+			if tc.held {
+				assert.DirExists(t, dir)
+				assert.Equal(t, dir, res.upload.HeldDir())
+			} else {
+				assert.NoDirExists(t, dir)
+			}
+		})
+	}
 }

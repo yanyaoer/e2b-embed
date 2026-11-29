@@ -3116,14 +3116,7 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 		}
 
 		res.completeUpload(spanCtx, err)
-
-		// The retry budget ran out, but the local copy is held and still
-		// readable: keep trying at a low rate outside the drain, so storage
-		// recovering is enough to bring the layer back, without a person
-		// re-uploading it.
-		if keepsReuploading(err) {
-			go s.keepReuploading(uploadCtx, sbx, res)
-		}
+		s.keepFailedUpload(uploadCtx, sbx, res, err)
 	})
 }
 

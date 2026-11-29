@@ -40,6 +40,13 @@ type BuilderConfig struct {
 
 	DefaultCacheDir string `env:"DEFAULT_CACHE_DIR,expand" envDefault:"${ORCHESTRATOR_BASE_PATH}/build"`
 
+	// HeldUploadsDir keeps the on-disk copy of a pause snapshot whose upload
+	// ran out of its retry budget, so a restart still uploads it (the caches
+	// are emptied at start). Neither cache sweep touches it; keep it on the
+	// filesystem of DefaultCacheDir and TemplateCacheDir so the copy is hard
+	// links. Empty disables it.
+	HeldUploadsDir string `env:"HELD_UPLOADS_DIR,expand" envDefault:"${ORCHESTRATOR_BASE_PATH}/held-uploads"`
+
 	Provider string `env:"PROVIDER" envDefault:"gcp"`
 
 	StorageConfig storage.Config
@@ -86,6 +93,7 @@ func makePathsAbsolute(c *BuilderConfig) error {
 	for _, item := range []*string{
 		&c.DefaultCacheDir,
 		&c.FirecrackerVersionsDir,
+		&c.HeldUploadsDir,
 		&c.HostBusyboxDir,
 		&c.HostEnvdPath,
 		&c.HostKernelsDir,

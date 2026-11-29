@@ -414,6 +414,7 @@ func Run(opts Options) bool {
 func ensureDirs(c cfg.Config) error {
 	for _, dir := range []string{
 		c.DefaultCacheDir,
+		c.HeldUploadsDir,
 		c.OrchestratorBaseDir,
 		c.StorageConfig.SandboxCacheDir,
 		c.SandboxDir,
@@ -454,6 +455,7 @@ func startupReclaimKeepPaths(c cfg.Config, templateStorage storage.Spec) ([]stri
 		c.OrchestratorBaseDir,
 		c.OrchestratorLockPath,
 		c.DefaultCacheDir,
+		c.HeldUploadsDir,
 		c.SharedChunkCacheDir,
 		c.SandboxDir,
 		c.FirecrackerVersionsDir,
@@ -1123,6 +1125,9 @@ func run(config cfg.Config, opts Options) (success bool) {
 	closers = append(closers, closer{"orchestrator server", func(ctx context.Context) error {
 		return orchestratorService.Close(ctx)
 	}})
+	// After NewCache and startup reclaim emptied the caches: snapshots whose
+	// upload failed before the restart are uploaded from their held copies.
+	orchestratorService.ResumeHeldUploads(ctx)
 
 	// template manager sandbox logger
 	tmplSbxLoggerExternal := sbxlogger.NewLogger(

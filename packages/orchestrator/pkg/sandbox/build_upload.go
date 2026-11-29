@@ -62,6 +62,9 @@ type Upload struct {
 	// failed is set by a Finish with an error; relanded once Relanded acted.
 	failed   atomic.Bool
 	relanded atomic.Bool
+	// heldDir is the on-disk copy PersistHeld or RestoreHeldUploads made, so
+	// a restart can still upload the snapshot; removed once it lands.
+	heldDir atomic.Pointer[string]
 }
 
 func NewUpload(
@@ -209,7 +212,8 @@ func (u *Upload) Wait(ctx context.Context) error {
 // re-uploaded, and it is counted as unlanded if it is a pause layer. Only an
 // upload whose snapshot the API already relies on ends this way; a caller
 // whose snapshot nothing will read after a failure ends it with Abandon
-// instead. Only the first of Finish and Abandon has an effect.
+// instead. Only the first of Finish and Abandon has an effect. A landed
+// upload removes the held copy PersistHeld or RestoreHeldUploads made.
 func (u *Upload) Finish(ctx context.Context, uploadErr error) {
 	if !u.finished.CompareAndSwap(false, true) {
 		return
@@ -221,6 +225,8 @@ func (u *Upload) Finish(ctx context.Context, uploadErr error) {
 	if uploadErr != nil {
 		outcome = template.UploadFailed
 		u.failed.Store(true)
+	} else {
+		u.dropHeld(ctx)
 	}
 	u.finishTemplate(outcome)
 }
@@ -240,6 +246,7 @@ func (u *Upload) Relanded(ctx context.Context) bool {
 	if u.uploads != nil {
 		u.uploads.publishUploadDoneToRedis(ctx, u.buildID, nil)
 	}
+	u.dropHeld(ctx)
 	u.finishTemplate(template.UploadLanded)
 
 	return true
