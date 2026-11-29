@@ -59,6 +59,9 @@ type Upload struct {
 	// Abandon, happen once.
 	finishTemplate func(template.UploadOutcome)
 	finished       atomic.Bool
+	// failed is set by a Finish with an error; relanded once Relanded acted.
+	failed   atomic.Bool
+	relanded atomic.Bool
 }
 
 func NewUpload(
@@ -217,8 +220,29 @@ func (u *Upload) Finish(ctx context.Context, uploadErr error) {
 	outcome := template.UploadLanded
 	if uploadErr != nil {
 		outcome = template.UploadFailed
+		u.failed.Store(true)
 	}
 	u.finishTemplate(outcome)
+}
+
+// Relanded reports that a re-upload (Run) after a failed Finish put the
+// snapshot in storage: the template cache lifts the holds the failure put on
+// the local copy and returns its pin, and cross-orch waiters get a success
+// hint. Same-orch waiters keep the failure on the future, which is set once;
+// Run has already swapped the finalized headers into the cached devices, so a
+// descendant's ancestor wait finds them there. It reports whether it acted:
+// only once, and only after a Finish with an error.
+func (u *Upload) Relanded(ctx context.Context) bool {
+	if !u.failed.Load() || !u.relanded.CompareAndSwap(false, true) {
+		return false
+	}
+
+	if u.uploads != nil {
+		u.uploads.publishUploadDoneToRedis(ctx, u.buildID, nil)
+	}
+	u.finishTemplate(template.UploadLanded)
+
+	return true
 }
 
 // Abandon ends an upload whose snapshot nothing will read — one that will

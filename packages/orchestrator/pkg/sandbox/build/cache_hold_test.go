@@ -160,3 +160,39 @@ func TestDiffStoreHoldCancelsScheduledDelete(t *testing.T) {
 		assert.True(t, store.Has(diff), "the held diff survives the scheduled delete")
 	})
 }
+
+// Once a later re-upload put the layer in storage, Unhold returns the diff to
+// the store's TTL: it expires like any other diff.
+func TestDiffStoreUnholdReturnsToTTL(t *testing.T) {
+	t.Parallel()
+	cachePath := t.TempDir()
+
+	c, err := cfg.Parse()
+	require.NoError(t, err)
+	flags := flagsWithMaxBuildCachePercentage(t, 100)
+
+	synctest.Test(t, func(t *testing.T) {
+		ttl := 1 * time.Second
+		store, err := NewDiffStore(c, flags, cachePath, ttl, 60*time.Second)
+		require.NoError(t, err)
+		store.Start(t.Context())
+		t.Cleanup(store.Close)
+
+		relanded := newRootFSDiff(t, cachePath, "relanded-build")
+		store.Add(relanded)
+		still := newRootFSDiff(t, cachePath, "still-held-build")
+		store.Add(still)
+
+		require.True(t, store.Hold(relanded.CacheKey()))
+		require.True(t, store.Hold(still.CacheKey()))
+		time.Sleep(10 * ttl)
+		require.True(t, store.Has(relanded), "held through the TTL before the re-upload")
+
+		require.True(t, store.Unhold(relanded.CacheKey()), "the diff was cached when unheld")
+		assert.False(t, store.isHeld(relanded.CacheKey()))
+		time.Sleep(10 * ttl)
+
+		assert.False(t, store.Has(relanded), "an unheld diff expires again")
+		assert.True(t, store.Has(still), "lifting one hold leaves the others")
+	})
+}

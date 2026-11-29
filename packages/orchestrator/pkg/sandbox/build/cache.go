@@ -64,9 +64,10 @@ type DiffStore struct {
 	// held entries are the only copy of a snapshot whose upload failed for
 	// good: storage does not have them, so dropping the file loses the layer
 	// for every sandbox whose chain maps into it. Unlike pinned, a hold also
-	// takes the entry off its TTL, and it is never lifted while the process
-	// lives. It is a separate set from pinned because Pin/Unpin is a boolean
-	// owned by the provisional swap, whose Unpin would otherwise lift it.
+	// takes the entry off its TTL, and only Unhold lifts it, once a later
+	// re-upload has put the layer in storage. It is a separate set from
+	// pinned because Pin/Unpin is a boolean owned by the provisional swap,
+	// whose Unpin would otherwise lift it.
 	held sync.Map // map[DiffStoreKey]struct{}
 }
 
@@ -406,11 +407,11 @@ func (s *DiffStore) isPinned(key DiffStoreKey) bool {
 	return ok
 }
 
-// Hold keeps key's diff on this node for the rest of the process: it is taken
-// off its TTL, skipped by disk-pressure eviction, and put back if a TTL
-// expiry still reaches it. For the diff of a snapshot whose upload failed,
-// which makes the local file the only copy. It reports whether the diff was
-// cached; a hold on an absent key still protects a later Add of it.
+// Hold keeps key's diff on this node until Unhold, or for the rest of the
+// process: it is taken off its TTL, skipped by disk-pressure eviction, and put
+// back if a TTL expiry still reaches it. For the diff of a snapshot whose
+// upload failed, which makes the local file the only copy. It reports whether
+// the diff was cached; a hold on an absent key still protects a later Add of it.
 func (s *DiffStore) Hold(key DiffStoreKey) bool {
 	s.held.Store(key, struct{}{})
 	s.resetDelete(key)
@@ -420,6 +421,22 @@ func (s *DiffStore) Hold(key DiffStoreKey) bool {
 		return false
 	}
 	s.cache.Set(key, item.Value(), ttlcache.NoTTL)
+
+	return true
+}
+
+// Unhold lifts a Hold once storage has the layer again, because a later
+// re-upload landed: the diff goes back on the store's TTL from now and is
+// eligible for disk-pressure eviction again. It reports whether the diff was
+// cached.
+func (s *DiffStore) Unhold(key DiffStoreKey) bool {
+	s.held.Delete(key)
+
+	item := s.cache.Get(key)
+	if item == nil {
+		return false
+	}
+	s.cache.Set(key, item.Value(), ttlcache.DefaultTTL)
 
 	return true
 }

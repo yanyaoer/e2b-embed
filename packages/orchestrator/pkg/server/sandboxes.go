@@ -2835,6 +2835,10 @@ type snapshotResult struct {
 	// abandoned. Both return the template cache pin.
 	completeUpload func(ctx context.Context, uploadErr error)
 	abandonUpload  func(ctx context.Context, err error)
+	// relandUpload ends an upload completeUpload failed, once a later
+	// re-upload (keepReuploading) landed: see advertiseSnapshot. Nil falls
+	// back to upload.Relanded.
+	relandUpload func(ctx context.Context)
 	// rootfsDiff is the snapshot's rootfs diff. With deferred export it is a
 	// promise-backed diff that resolves only once the background seal finishes,
 	// so the prefetch harvest waits on its CachePath before its throwaway resume
@@ -2974,7 +2978,7 @@ func (s *Server) snapshotAndCacheSandbox(
 
 	telemetry.ReportEvent(ctx, "added snapshot to template cache")
 
-	completeUpload, abandonUpload, advertised := s.advertiseSnapshot(ctx, upload, meta.Template.BuildID, after == sandboxStaysPaused)
+	completeUpload, abandonUpload, relandUpload, advertised := s.advertiseSnapshot(ctx, upload, meta.Template.BuildID, after == sandboxStaysPaused)
 
 	return &snapshotResult{
 		meta:                 meta,
@@ -2982,6 +2986,7 @@ func (s *Server) snapshotAndCacheSandbox(
 		upload:               upload,
 		completeUpload:       completeUpload,
 		abandonUpload:        abandonUpload,
+		relandUpload:         relandUpload,
 		objectMetadata:       objectMetadata,
 		filesystemOnly:       filesystemOnly || snapshot.FilesystemSnapshot,
 		rootfsDiff:           snapshot.RootfsDiff,
@@ -2997,8 +3002,11 @@ func (s *Server) snapshotAndCacheSandbox(
 // complete with its outcome, or abandon when nothing will read the snapshot,
 // and whether the offer was registered. Either withdraws the offer, except
 // after a retained capture's failed upload: this node may hold the only copy,
-// so peers can read it while the key and the local cache entry last.
-func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, buildID string, retained bool) (complete, abandon func(context.Context, error), advertised bool) {
+// so peers can read it while the key and the local cache entry last. reland
+// ends that failed upload once a later re-upload put it in storage: it runs
+// Upload.Relanded, marks the build uploaded and withdraws an offer the
+// failure left in place.
+func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, buildID string, retained bool) (complete, abandon func(context.Context, error), reland func(context.Context), advertised bool) {
 	// Capture once so Register and the symmetric Unregister inside
 	// completeUpload don't drift if the flag flips mid-upload.
 	peerEnabled := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerChunkTransferFlag)
@@ -3033,6 +3041,17 @@ func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, 
 		finishPeer(ctx, false)
 	}
 
+	reland = func(ctx context.Context) {
+		if !upload.Relanded(ctx) {
+			return
+		}
+		if retained {
+			finishPeer(ctx, true)
+		} else if peerEnabled {
+			s.uploadedBuilds.Set(buildID, struct{}{}, ttlcache.DefaultTTL)
+		}
+	}
+
 	if peerEnabled {
 		if err := s.peerRegistry.Register(ctx, buildID, redisPeerKeyTTL); err != nil {
 			logger.L().Warn(ctx, "failed to register peer address for routing", logger.WithBuildID(buildID), zap.Error(err))
@@ -3041,7 +3060,7 @@ func (s *Server) advertiseSnapshot(ctx context.Context, upload *sandbox.Upload, 
 		}
 	}
 
-	return complete, abandon, advertised
+	return complete, abandon, reland, advertised
 }
 
 // snapshotLineage describes the snapshot of a sandbox running on predecessor.
@@ -3097,6 +3116,14 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 		}
 
 		res.completeUpload(spanCtx, err)
+
+		// The retry budget ran out, but the local copy is held and still
+		// readable: keep trying at a low rate outside the drain, so storage
+		// recovering is enough to bring the layer back, without a person
+		// re-uploading it.
+		if keepsReuploading(err) {
+			go s.keepReuploading(uploadCtx, sbx, res)
+		}
 	})
 }
 

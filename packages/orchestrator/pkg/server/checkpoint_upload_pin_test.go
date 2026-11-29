@@ -266,7 +266,7 @@ func TestAdvertiseSnapshot(t *testing.T) {
 			}
 			res, f := checkpointUpload(t, tc.putErr)
 			var advertised bool
-			res.completeUpload, res.abandonUpload, advertised = s.advertiseSnapshot(t.Context(), res.upload, buildID, tc.retained)
+			res.completeUpload, res.abandonUpload, res.relandUpload, advertised = s.advertiseSnapshot(t.Context(), res.upload, buildID, tc.retained)
 
 			_, offered, err := peers.Lookup(t.Context(), buildID)
 			require.NoError(t, err)

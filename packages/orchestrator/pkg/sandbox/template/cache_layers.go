@@ -51,6 +51,14 @@ var unlandedHeldMetric = utils.Must(meter.Int64Counter("orchestrator.templates.c
 	metric.WithDescription("Snapshot layers whose upload failed, kept pinned on this node as the only copy"),
 	metric.WithUnit("{layer}")))
 
+// relandedMetric counts held layers whose later re-upload landed, so their
+// hold and pin were returned. held minus relanded is the number of layers
+// that still exist only on this node; the unlanded layers gauge reads the same
+// from the cache, since a relanded layer's mark moves to UploadLanded.
+var relandedMetric = utils.Must(meter.Int64Counter("orchestrator.templates.cache.snapshot_layers_relanded",
+	metric.WithDescription("Snapshot layers held after a failed upload whose later re-upload landed"),
+	metric.WithUnit("{layer}")))
+
 var (
 	attrOutcomeReleased    = attribute.String("outcome", "released")
 	attrOutcomeExpiredHeld = attribute.String("outcome", "expired_held")
@@ -341,35 +349,81 @@ func (c *Cache) releaseSupersededLocked(ctx context.Context, t Template) bool {
 // on t's mark and then returns the upload's pin, in that order, so the
 // refs == 0 edge the return produces already reads the outcome. The other
 // order would evaluate the release with the upload still running and leave a
-// landed layer to its TTL. Only the first call acts.
+// landed layer to its TTL. Only the first call acts, except as below.
 //
 // UploadFailed is the exception: storage does not have the snapshot, so the
 // local entry and its diffs (heldKeys) are the only copy, and a chain that
-// maps into them breaks for good once they are dropped. The pin is kept for
-// the rest of the process and the diffs are held in the build store, so
-// neither the template TTL nor the diff TTL or disk pressure can remove them.
-// A restart still loses them (headers live only in memory); it must wait
-// until the layer is re-uploaded.
+// maps into them breaks for good once they are dropped. The pin is kept and
+// the diffs are held in the build store, so neither the template TTL nor the
+// diff TTL or disk pressure can remove them. A restart still loses them
+// (headers live only in memory); it must wait until the layer is re-uploaded.
+//
+// A re-upload that lands later reports UploadLanded after the UploadFailed:
+// that second call moves the mark to landed, lifts the holds and returns the
+// pin, as a landed first finish would have. It is the only later call that
+// acts.
 func (c *Cache) uploadFinisher(t Template, release func(), heldKeys ...build.DiffStoreKey) func(UploadOutcome) {
-	var once sync.Once
+	var (
+		mu       sync.Mutex
+		finished bool
+		holding  bool
+	)
 
 	return func(outcome UploadOutcome) {
-		once.Do(func() {
-			if m, ok := t.(markable); ok {
-				c.extendMu.Lock()
-				if !m.mark().landed() {
-					m.mark().upload.Store(uint32(outcome))
-				}
-				c.extendMu.Unlock()
-			}
-			if outcome == UploadFailed {
-				c.holdUnlanded(t, heldKeys)
+		mu.Lock()
+		defer mu.Unlock()
 
-				return
-			}
+		switch {
+		case !finished:
+			finished = true
+		case holding && outcome == UploadLanded:
+			holding = false
+			c.markOutcome(t, outcome)
+			c.releaseRelanded(t, heldKeys)
 			release()
-		})
+
+			return
+		default:
+			return
+		}
+
+		c.markOutcome(t, outcome)
+		if outcome == UploadFailed {
+			holding = true
+			c.holdUnlanded(t, heldKeys)
+
+			return
+		}
+		release()
 	}
+}
+
+// markOutcome records how t's own upload ended on its mark. A landed mark is
+// final.
+func (c *Cache) markOutcome(t Template, outcome UploadOutcome) {
+	m, ok := t.(markable)
+	if !ok {
+		return
+	}
+	c.extendMu.Lock()
+	if !m.mark().landed() {
+		m.mark().upload.Store(uint32(outcome))
+	}
+	c.extendMu.Unlock()
+}
+
+// releaseRelanded lifts the holds holdUnlanded put on a failed upload's diffs
+// once a later re-upload landed. The caller returns the template pin.
+func (c *Cache) releaseRelanded(t Template, keys []build.DiffStoreKey) {
+	for _, key := range keys {
+		if c.buildStore != nil {
+			c.buildStore.Unhold(key)
+		}
+	}
+	relandedMetric.Add(context.Background(), 1)
+	logger.L().Info(context.Background(), "held snapshot re-uploaded: storage has it again, releasing the local copy",
+		zap.String("cache_identifier", t.Files().CacheIdentifier),
+		zap.Int("diffs", len(keys)))
 }
 
 // holdUnlanded keeps a failed upload's diffs on this node. The template pin
