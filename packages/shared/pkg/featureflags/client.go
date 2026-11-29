@@ -171,6 +171,15 @@ func NewClientWithLogLevel(deploymentEnvironment, serviceName, serviceVersion st
 	}
 
 	if sdkKey == "" {
+		overridden, err := applyOfflineOverridesFromEnv()
+		if err != nil {
+			return nil, err
+		}
+		if len(overridden) > 0 {
+			logger.L().Info(context.Background(), "feature flags overridden for the offline client",
+				zap.String("env", offlineOverridesEnv), zap.Strings("flags", overridden))
+		}
+
 		cfg.DataSource = launchDarklyOfflineStore
 		cfg.Events = ldcomponents.NoEvents()
 		cfg.DiagnosticOptOut = true
