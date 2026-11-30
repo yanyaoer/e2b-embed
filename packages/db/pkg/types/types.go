@@ -262,7 +262,21 @@ const (
 	BuildStatusUploaded     BuildStatus = "uploaded"
 	BuildStatusSuccess      BuildStatus = "success"
 	BuildStatusFailed       BuildStatus = "failed"
+	// BuildStatusUploadPending marks a paused sandbox's snapshot build whose
+	// upload to object storage the node has not yet confirmed. It is in the
+	// ready group (resumable), but only on the node that took it. #1269.
+	BuildStatusUploadPending BuildStatus = "upload_pending"
+	// BuildStatusUploadFailed marks one whose upload gave up. The node keeps
+	// the only copy and keeps re-uploading it, so it is still resumable there
+	// and moves to success if a re-upload lands.
+	BuildStatusUploadFailed BuildStatus = "upload_failed"
 )
+
+// UploadUnlanded reports whether s is a snapshot build whose upload has not
+// been confirmed, so it is resumable only on the node that took it.
+func (s BuildStatus) UploadUnlanded() bool {
+	return s == BuildStatusUploadPending || s == BuildStatusUploadFailed
+}
 
 // BuildStatusGroup represents the normalized status from the status_group
 // computed column. Use this type for all read-side comparisons.

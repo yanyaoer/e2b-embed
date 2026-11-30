@@ -540,8 +540,12 @@ func (o *Orchestrator) CreateSandbox(
 	var node *nodemanager.Node
 
 	// Only a resume is pinned to the node its snapshot was taken on; any other
-	// start from a snapshot (a fork) is placed like a new sandbox.
-	affinityRequested := isResume && sbxData.NodeID != nil
+	// start from a snapshot (a fork) is placed like a new sandbox. A snapshot
+	// whose upload has not landed is the exception: the node that took it
+	// holds the only copy, so a resume or a fork of it runs there or nowhere
+	// (#1269).
+	originOnly := sbxData.NodeID != nil && sbxData.Build.Status.UploadUnlanded()
+	affinityRequested := (isResume || originOnly) && sbxData.NodeID != nil
 	if affinityRequested {
 		telemetry.ReportEvent(ctx, "Placing sandbox on the node where the snapshot was taken")
 
@@ -575,6 +579,18 @@ func (o *Orchestrator) CreateSandbox(
 		clusterNodes = isolatedCandidates
 	}
 
+	if originOnly {
+		clusterNodes, err = unlandedSnapshotCandidates(node, *sbxData.NodeID)
+		if err != nil {
+			return sandbox.Sandbox{}, &api.APIError{
+				Code:      http.StatusServiceUnavailable,
+				ClientMsg: "The sandbox's snapshot is still being uploaded and only the node that took it can start it; that node is not available right now, please retry later",
+				Err:       fmt.Errorf("sandbox '%s' (build %s): %w", sandboxID, sbxData.Build.ID, err),
+				Retryable: apierrors.CanRetry,
+			}
+		}
+	}
+
 	allLabels, labelFilteringEnabled := o.generateRequiredNodeLabels(ctx, sandboxID, team, sbxData)
 
 	requirements := placement.Requirements{
@@ -584,7 +600,8 @@ func (o *Orchestrator) CreateSandbox(
 
 	placed, err := placement.PlaceSandboxCompletingStartedCreate(ctx, o.placementAlgorithm, clusterNodes, node, sbxRequest, requirements, labelFilteringEnabled, allLabels, completeStartedCreateUntil)
 	if err != nil {
-		if isResume && placed.TimedOut {
+		// An unlanded snapshot cannot move: its only copy is on the origin node.
+		if isResume && placed.TimedOut && !originOnly {
 			// Remap by the snapshot's own sandbox ID: when forking, the started
 			// sandbox ID has no snapshot row and the remap would silently no-op.
 			snapshotSandboxID := sandboxID

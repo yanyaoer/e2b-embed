@@ -143,8 +143,11 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, node *nodemanager.Node,
 	}
 
 	// The node may capture a full pause as disk-only (a powered-off guest);
-	// both records carry the kind it took.
-	if err := o.finishSnapshotBuildWithKind(ctx, result.BuildID, sbx.SandboxID, currentKind, captured, marked, types.BuildStatusSuccess, captured != filesystemOnly); err != nil {
+	// both records carry the kind it took. The node uploads the snapshot after
+	// Pause returns, so with SnapshotUploadPending the build is recorded
+	// upload_pending and the upload reconciler moves it on (#1269); a result
+	// the node records before this write is still read then.
+	if err := o.finishSnapshotBuildWithKind(ctx, result.BuildID, sbx.SandboxID, currentKind, captured, marked, o.pauseBuildStatus(), captured != filesystemOnly); err != nil {
 		telemetry.ReportCriticalError(ctx, "error pausing sandbox", err)
 
 		return fmt.Errorf("error pausing sandbox: %w", err)

@@ -31,6 +31,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/servicediscovery"
 	"github.com/e2b-dev/infra/packages/shared/pkg/smap"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/uploadresult"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -86,6 +87,13 @@ type Orchestrator struct {
 
 	snapshotUpsertSem *utils.AdjustableSemaphore
 	redisStorage      *redisbackend.Storage
+
+	// uploadResults is where nodes record whether a snapshot upload landed;
+	// the upload reconciler moves unlanded builds on by it. Nil without Redis.
+	uploadResults uploadresult.Store
+	// recordUploadPending makes a pause record upload_pending instead of
+	// success (cfg SnapshotUploadPending, #1269).
+	recordUploadPending bool
 
 	// work tracks operations that continue after their caller is gone, so a
 	// drain waits for them instead of killing them mid-write.
@@ -204,6 +212,7 @@ func New(
 		nodeCreds:            nodeCreds,
 		clusters:             clusters,
 		redisStorage:         redisStorage,
+		uploadResults:        uploadresult.NewRedisStore(redisClient),
 
 		createdCounter: createdCounter,
 
@@ -256,6 +265,11 @@ func New(
 	}
 
 	go o.refreshFlagConfig(ctx)
+
+	o.recordUploadPending = config.SnapshotUploadPending && o.uploadResults != nil
+	if o.uploadResults != nil {
+		go o.reconcileUploadOutcomes(ctx, uploadReconcileInterval)
+	}
 
 	return &o, nil
 }

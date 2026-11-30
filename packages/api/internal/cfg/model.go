@@ -189,6 +189,14 @@ type Config struct {
 	// 0.5, so clusters without a pool should set this false and rank on CPU.
 	BestOfKHugepageMemory bool `env:"BEST_OF_K_HUGEPAGE_MEMORY" envDefault:"true"`
 
+	// SnapshotUploadPending records a pause's snapshot build as
+	// upload_pending instead of success until its node reports the upload
+	// landed, and resumes such a build only on that node (#1269). Off by
+	// default: turn it on only once every orchestrator records upload results
+	// (orchestrator:upload:result:<build> in Redis), or builds paused on an
+	// older node stay upload_pending, pinned to it.
+	SnapshotUploadPending bool `env:"SNAPSHOT_UPLOAD_PENDING" envDefault:"false"`
+
 	// OutboxMaxWorkers is how many River outbox jobs one API replica works at
 	// once.
 	OutboxMaxWorkers int `env:"OUTBOX_MAX_WORKERS" envDefault:"10"`

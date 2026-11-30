@@ -24,6 +24,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/uploadresult"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -70,6 +71,9 @@ type Uploads struct {
 	p2p         peerclient.Resolver
 	redis       redis.UniversalClient
 	ff          *featureflags.Client
+	// results keeps each build's upload outcome for the API, which moves a
+	// paused build out of upload_pending by it. Nil without Redis.
+	results uploadresult.Store
 
 	futures *ttlcache.Cache[uuid.UUID, *utils.ErrorOnce]
 }
@@ -80,7 +84,7 @@ func NewUploads(tc *template.Cache, persistence storage.StorageProvider, p2p pee
 	)
 	go futures.Start()
 
-	return &Uploads{tc: tc, persistence: persistence, p2p: p2p, redis: redisClient, ff: ff, futures: futures}
+	return &Uploads{tc: tc, persistence: persistence, p2p: p2p, redis: redisClient, ff: ff, results: uploadresult.NewRedisStore(redisClient), futures: futures}
 }
 
 func (u *Uploads) Stop() {
@@ -346,7 +350,13 @@ func uploadDoneChannel(buildID uuid.UUID) string {
 // publishUploadDoneToRedis broadcasts an upload-finished signal so cross-orch waiters can stop
 // polling. Best-effort; failures fall through to the ticker poll. Empty
 // payload = success; non-empty = the upload error message.
+//
+// The outcome is also recorded under uploadresult.Key first: the publish is
+// lost on anyone not subscribed at that moment, and the API, which records a
+// paused build as upload_pending until it learns the outcome, reads the key.
 func (u *Uploads) publishUploadDoneToRedis(ctx context.Context, buildID uuid.UUID, uploadErr error) {
+	u.recordResult(ctx, buildID, uploadErr)
+
 	if u.redis == nil {
 		return
 	}
@@ -358,6 +368,22 @@ func (u *Uploads) publishUploadDoneToRedis(ctx context.Context, buildID uuid.UUI
 
 	if err := u.redis.Publish(ctx, uploadDoneChannel(buildID), payload).Err(); err != nil {
 		logger.L().Warn(ctx, "failed to publish upload-done signal",
+			logger.WithBuildID(buildID.String()),
+			zap.Error(err),
+		)
+	}
+}
+
+// recordResult stores buildID's upload outcome for the API. Best-effort: a
+// lost write leaves the build upload_pending, which only keeps its resume on
+// the origin node.
+func (u *Uploads) recordResult(ctx context.Context, buildID uuid.UUID, uploadErr error) {
+	if u.results == nil {
+		return
+	}
+
+	if err := u.results.Record(context.WithoutCancel(ctx), buildID, uploadErr); err != nil {
+		logger.L().Warn(ctx, "failed to record upload result",
 			logger.WithBuildID(buildID.String()),
 			zap.Error(err),
 		)

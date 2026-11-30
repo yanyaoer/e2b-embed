@@ -62,7 +62,9 @@ func buildStatusFromStatus(status types.BuildStatus) api.BuildStatus {
 	switch status {
 	case types.BuildStatusFailed:
 		return api.BuildStatusFailed
-	case types.BuildStatusUploaded, types.BuildStatusSuccess:
+	// An unlanded snapshot build is in the ready group and resumable (on its
+	// origin node), like the status_group mapping says. #1269.
+	case types.BuildStatusUploaded, types.BuildStatusSuccess, types.BuildStatusUploadPending, types.BuildStatusUploadFailed:
 		return api.BuildStatusSuccess
 	default:
 		return api.BuildStatusBuilding
